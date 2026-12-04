@@ -173,7 +173,7 @@
   .form-group { margin-bottom: 14px; }
   .form-label { font-size: 12px; font-weight: 600; color: var(--text2); margin-bottom: 5px; display: block; }
   .form-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  input[type=text], input[type=date], input[type=number], select, textarea {
+  input[type=text], input[type=email], input[type=password], input[type=date], input[type=number], select, textarea {
     font-family: 'DM Sans', sans-serif; font-size: 13px; color: var(--text);
     background: var(--surface); border: 1px solid var(--border2); border-radius: var(--radius-sm);
     padding: 7px 11px; width: 100%; transition: border-color 0.15s; outline: none;
@@ -342,6 +342,17 @@
 </head>
 <body>
 <div class="app" id="root"></div>
+<div id="auth-screen" style="display:none;position:fixed;inset:0;z-index:300;background:var(--bg);align-items:center;justify-content:center;padding:1rem;">
+  <form id="auth-form" onsubmit="authSignIn(event)" style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 8px 40px rgba(0,0,0,0.08);width:100%;max-width:380px;padding:2rem 1.75rem;">
+    <div style="font-size:20px;font-weight:600;letter-spacing:-0.02em;">Data Team Project Board</div>
+    <div style="font-size:13px;color:var(--text3);margin:4px 0 1.5rem;">Sign in to continue</div>
+    <div class="form-group"><label class="form-label" for="auth-email">Email</label><input type="email" id="auth-email" autocomplete="username" required></div>
+    <div class="form-group"><label class="form-label" for="auth-password">Password</label><input type="password" id="auth-password" autocomplete="current-password" required></div>
+    <div id="auth-error" style="display:none;font-size:12px;color:var(--danger);background:var(--danger-bg);border:1px solid #f5c5be;border-radius:var(--radius-sm);padding:8px 10px;margin-bottom:12px;"></div>
+    <button type="submit" id="auth-submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:4px;">Sign in</button>
+  </form>
+</div>
+<div id="user-chip" class="no-print" style="display:none;position:fixed;bottom:14px;right:16px;z-index:150;align-items:center;gap:4px;background:var(--surface);border:1px solid var(--border);border-radius:100px;padding:4px 6px 4px 12px;font-size:12px;box-shadow:var(--shadow);"></div>
 <div id="sync-bar" style="position:fixed;top:0;left:0;right:0;z-index:400;height:3px;background:var(--accent);transform:scaleX(0);transform-origin:left;transition:transform 0.4s ease;"></div>
 <div id="sync-toast" style="position:fixed;top:16px;right:16px;z-index:500;background:var(--text);color:#fff;font-size:13px;font-weight:500;padding:10px 16px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity 0.25s;display:flex;align-items:center;gap:8px;box-shadow:0 4px 16px rgba(0,0,0,0.2);"></div>
 <div id="confirm-overlay" style="display:none;position:fixed;inset:0;background:rgba(20,18,14,0.45);z-index:200;align-items:center;justify-content:center;">
@@ -362,6 +373,8 @@
    DATA LAYER: Supabase
    Google Sheets is no longer used for data. The Apps Script web app is kept
    ONLY to send task-assignment emails (see sendNotifications).
+   Everyone signs in with a Supabase Auth email + password before any data
+   loads; the tables only accept reads and writes from signed-in users.
    ════════════════════════════════════════ */
 
 /* 1) Paste your Supabase values here (Supabase > Project Settings > API).
@@ -418,7 +431,7 @@ function sbClient() {
   if (_sb) return _sb;
   if (!window.supabase || !window.supabase.createClient) throw new Error('Supabase library did not load');
   if (/^PASTE_/.test(SUPABASE_URL) || /^PASTE_/.test(SUPABASE_ANON_KEY)) throw new Error('Supabase URL and key are not set at the top of the script');
-  _sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+  _sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
   return _sb;
 }
 
@@ -820,6 +833,7 @@ function buildSaveTasks() {
 /* ── Load all data from Supabase ── */
 function loadState() { return dbRun(_loadState); }
 async function _loadState() {
+  if (!_session) return;
   showToast('Loading data…', false);
   try {
     const [projRows, todoRows, adHocRows, goalRows, excelRows, trainRows, trainTodoRows, timeLogRows, pgRows] = await Promise.all(TABLE_ORDER.map(dbLoad));
@@ -901,6 +915,99 @@ async function saveState() {
 
   syncing = false;
   if (pendingSave) { pendingSave = false; saveState(); }
+}
+
+/* ── Sign-in (Supabase Auth, email + password) ──
+   Accounts are created in Supabase > Authentication > Users. The session is
+   remembered in this browser and refreshed automatically, so people only
+   sign in again after signing out or a long time away. */
+let _session = null;
+function authUserEmail() { return (_session && _session.user && _session.user.email) || ''; }
+
+function showSignIn(msg) {
+  document.getElementById('auth-screen').style.display = 'flex';
+  document.getElementById('user-chip').style.display = 'none';
+  const err = document.getElementById('auth-error');
+  if (msg) { err.textContent = msg; err.style.display = 'block'; } else { err.style.display = 'none'; }
+  setTimeout(() => {
+    const em = document.getElementById('auth-email'), pw = document.getElementById('auth-password');
+    if (em && !em.value) em.focus(); else if (pw) pw.focus();
+  }, 50);
+}
+function hideSignIn() { document.getElementById('auth-screen').style.display = 'none'; }
+function renderUserChip() {
+  const c = document.getElementById('user-chip');
+  c.innerHTML = `<span style="color:var(--text3);">Signed in as</span>&nbsp;<strong style="font-weight:600;">${esc(authUserEmail())}</strong><button class="btn btn-sm" style="margin-left:8px;padding:2px 10px;border-radius:100px;" onclick="authSignOut()">Sign out</button>`;
+  c.style.display = 'flex';
+}
+
+async function authSignIn(ev) {
+  if (ev) ev.preventDefault();
+  const email = document.getElementById('auth-email').value.trim();
+  const password = document.getElementById('auth-password').value;
+  const btn = document.getElementById('auth-submit');
+  btn.disabled = true; btn.textContent = 'Signing in…';
+  try {
+    const { data, error } = await sbClient().auth.signInWithPassword({ email: email, password: password });
+    if (error) throw error;
+    document.getElementById('auth-password').value = '';
+    await onSignedIn(data.session);
+  } catch (e) {
+    console.error('Sign-in error:', e);
+    const m = (e && e.message) || String(e);
+    showSignIn(/invalid login credentials/i.test(m) ? 'Email or password is incorrect.' : 'Could not sign in: ' + m);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Sign in';
+  }
+}
+
+async function onSignedIn(session) {
+  _session = session;
+  hideSignIn();
+  renderUserChip();
+  await loadState();
+  lastRefresh = Date.now();
+  render();
+}
+
+function clearBoardData() {
+  dbReady = false;
+  state.projects = []; state.adHocTasks = []; state.teamGoals = []; state.excelReports = []; state.trainings = [];
+  tt.entries = []; tt.allEntries = [];
+  Object.keys(_snap).forEach(k => { delete _snap[k]; });
+  _loadedTables.clear();
+  closeModal();
+  document.getElementById('root').innerHTML = '';
+}
+
+function handleSignedOut(msg) {
+  _session = null;
+  if (tt.running) ttDiscardTimer();
+  clearBoardData();
+  showSignIn(msg);
+}
+
+async function authSignOut() {
+  if (tt.running && !confirm('A timer is running. Signing out will discard it. Sign out anyway?')) return;
+  await _dbQueue;            // let any save that is still running finish first
+  _session = null;
+  try { await sbClient().auth.signOut(); } catch (e) { console.error('Sign-out error:', e); }
+  handleSignedOut();
+}
+
+async function startApp() {
+  let client;
+  try { client = sbClient(); }
+  catch (e) { console.error('Startup error:', e); showSignIn(e.message); return; }
+  client.auth.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_OUT') { if (_session) handleSignedOut('You were signed out. Please sign in again.'); }
+    else if (session && _session) _session = session;
+  });
+  let session = null;
+  try { const { data } = await client.auth.getSession(); session = data && data.session; }
+  catch (e) { console.error('Session check failed:', e); }
+  if (session) await onSignedIn(session);
+  else showSignIn();
 }
 
 const OWNER_OPTIONS = ['Manager', 'Analyst'];
@@ -3838,7 +3945,7 @@ async function refreshIfStale(minAgeMs) {
   if (document.getElementById('modal-overlay').classList.contains('open')) return;
   var ae = document.activeElement;
   if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
-  if (syncing || pendingSave || _dbBusy) return;
+  if (!_session || syncing || pendingSave || _dbBusy) return;
   if (Date.now() - lastRefresh < minAgeMs) return;
   lastRefresh = Date.now();
   await loadState();
@@ -3850,7 +3957,7 @@ document.addEventListener('visibilitychange', function() {
 window.addEventListener('focus', function() { refreshIfStale(15000); });
 setInterval(function() { refreshIfStale(120000); }, 60000);
 
-loadState().then(() => render()).catch(() => render());
+startApp();
 </script>
 </body>
 </html>
