@@ -6,6 +6,7 @@
 <title>Data Team Project Board</title>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -357,11 +358,241 @@
   <div class="modal" id="modal-content"></div>
 </div>
 <script>
-/* ── Apps Script Web App (replaces direct Sheets API) ── */
+/* ════════════════════════════════════════
+   DATA LAYER: Supabase
+   Google Sheets is no longer used for data. The Apps Script web app is kept
+   ONLY to send task-assignment emails (see sendNotifications).
+   ════════════════════════════════════════ */
+
+/* 1) Paste your Supabase values here (Supabase > Project Settings > API).
+      Use the anon / publishable key. Never paste the service_role / secret key. */
+const SUPABASE_URL      = 'https://jtrcoqobfqtxogngtiaq.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_36uwLC61ak7xBVyG4BJ-FA_lgUQ30eJ';
+
+/* 2) Apps Script web app: used ONLY for assignment emails now. */
+const APPS_URL = 'https://script.google.com/macros/s/AKfycbxb3XtUDX04nYyyRvCxq7LuQN7OG3DQbR6jBFsCacmVNiiHEGR3jbJa2AnX722Lq4Lr/exec';
+
+/* 3) Optional name overrides. The board finds tables and columns on its own when
+      they are named like the old sheet tabs and headers, in any letter case or
+      snake_case (Projects / projects, estCompletionDate / est_completion_date).
+      Only fill these in if a name is different, for example:
+        const TABLE_NAMES  = { TimeLog: 'time_entries' };
+        const COLUMN_NAMES = { Projects: { sfCase: 'salesforce_case' } };            */
+const TABLE_NAMES  = { ExcelReports: 'ExcelReporting', Trainings: 'Training', TrainingTodos: 'TrainingToDos' };
+const COLUMN_NAMES = {};
+
+/* Field types per table (field names = the old sheet headers). Anything not listed is text. */
+const TABLE_SPECS = {
+  Projects:      { key:'id',   kinds:{ rockRelated:'bool', progress:'int', startDate:'date', estCompletionDate:'date', completionDate:'date' } },
+  Todos:         { key:'id',   kinds:{ dueDate:'date', done:'bool', order:'int' } },
+  AdHocTasks:    { key:'id',   kinds:{ dueDate:'date', done:'bool' } },
+  Goals:         { key:'id',   kinds:{ deadline:'date', achieved:'bool', isRock:'bool' } },
+  ExcelReports:  { key:'id',   kinds:{ completions:'json' } },
+  Trainings:     { key:'id',   kinds:{ dueDate:'date' } },
+  TrainingTodos: { key:'id',   kinds:{ dueDate:'date', done:'bool' } },
+  TimeLog:       { key:'id',   kinds:{ id:'numid', date:'date', startTime:'ts', endTime:'ts', duration:'int', checkRock:'bool', checkIssue:'bool', checkProject:'bool', checkTask:'bool' } },
+  ProjectGroups: { key:'name', kinds:{} }
+};
+const TABLE_ORDER = ['Projects','Todos','AdHocTasks','Goals','ExcelReports','Trainings','TrainingTodos','TimeLog','ProjectGroups'];
+// Writes go parents-first; deletes go children-first (safe with foreign keys).
+const SYNC_ORDER = ['ProjectGroups','Goals','Projects','Trainings','ExcelReports','AdHocTasks','Todos','TrainingTodos','TimeLog'];
+
+function tableFields(t) {
+  switch (t) {
+    case 'Projects':      return projectsToRows([])[0];
+    case 'Todos':         return todosToRows([])[0];
+    case 'AdHocTasks':    return adHocToRows([])[0];
+    case 'Goals':         return goalsToRows([])[0];
+    case 'ExcelReports':  return excelReportsToRows([])[0];
+    case 'Trainings':     return trainingsToRows([])[0];
+    case 'TrainingTodos': return trainingTodosToRows([])[0];
+    case 'TimeLog':       return timeLogToRows([])[0];
+    case 'ProjectGroups': return ['name'];
+  }
+  throw new Error('Unknown table ' + t);
+}
+
+/* ── Supabase client ── */
+let _sb = null;
+function sbClient() {
+  if (_sb) return _sb;
+  if (!window.supabase || !window.supabase.createClient) throw new Error('Supabase library did not load');
+  if (/^PASTE_/.test(SUPABASE_URL) || /^PASTE_/.test(SUPABASE_ANON_KEY)) throw new Error('Supabase URL and key are not set at the top of the script');
+  _sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+  return _sb;
+}
+
+/* ── Table / column name resolution ── */
+const _resolvedTable = {};   // app table -> Supabase table
+const _colMap = {};          // app table -> { field: column } (auto-detected)
+const _skipCols = {};        // app table -> Set(fields with no matching column)
+const _missingCols = [];
+let _warnedMissing = false;
+function snakeCase(s) { return s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(); }
+function nameCandidates(n) { return Array.from(new Set([n, n.toLowerCase(), snakeCase(n)])); }
+function dbTable(t) { return _resolvedTable[t] || TABLE_NAMES[t] || t; }
+function dbCol(t, f) { return (COLUMN_NAMES[t] && COLUMN_NAMES[t][f]) || (_colMap[t] && _colMap[t][f]) || f; }
+
+async function resolveTable(t) {
+  if (_resolvedTable[t]) return _resolvedTable[t];
+  const cands = TABLE_NAMES[t] ? [TABLE_NAMES[t]] : nameCandidates(t);
+  let lastErr = null;
+  for (const name of cands) {
+    const { data, error } = await sbClient().from(name).select('*').limit(1);
+    if (!error) { _resolvedTable[t] = name; resolveColumns(t, data && data[0]); return name; }
+    lastErr = error;
+  }
+  throw new Error('Table for "' + t + '" not found (tried ' + cands.join(', ') + '): ' + (lastErr && lastErr.message));
+}
+
+function resolveColumns(t, sample) {
+  if (!sample) return; // empty table: assume columns match the field names
+  const have = Object.keys(sample);
+  const lower = {};
+  have.forEach(c => { lower[c.toLowerCase()] = c; });
+  const map = {}, skip = new Set();
+  tableFields(t).forEach(f => {
+    if (COLUMN_NAMES[t] && COLUMN_NAMES[t][f]) return;
+    if (have.indexOf(f) !== -1) return;
+    const hit = lower[f.toLowerCase()] || lower[snakeCase(f)];
+    if (hit) map[f] = hit;
+    else { skip.add(f); _missingCols.push(t + '.' + f); }
+  });
+  _colMap[t] = map;
+  _skipCols[t] = skip;
+}
+
+/* ── Value conversion: app (sheet-style strings) <-> Supabase types ── */
+function toDbValue(kind, v) {
+  if (v === undefined || v === null || v === '') return null;
+  switch (kind) {
+    case 'bool':  return v === true || v === 'true' || v === 'TRUE';
+    case 'int':   { const n = parseInt(v, 10); return isNaN(n) ? null : n; }
+    case 'numid': return /^\d+$/.test(String(v)) ? Number(v) : v;
+    case 'date':  return toPlainDateStr(v) || null;
+    case 'list':  { const a = Array.isArray(v) ? v : String(v).split('|'); const f = a.filter(Boolean); return f.length ? f : null; }
+    case 'json':  if (typeof v !== 'string') return v; try { return JSON.parse(v); } catch (e) { return v; }
+    default:      return v; // text, ts
+  }
+}
+function fromDbValue(kind, v) {
+  if (v === undefined || v === null) return '';
+  switch (kind) {
+    case 'bool':  return (v === true || v === 'true' || v === 'TRUE') ? 'true' : 'false';
+    case 'numid': return /^\d+$/.test(String(v)) ? Number(v) : v;
+    case 'json':  return typeof v === 'string' ? v : JSON.stringify(v);
+    case 'list': {
+      if (Array.isArray(v)) return v.join('|');
+      const s = String(v).trim();
+      if (s.charAt(0) === '[') { try { const a = JSON.parse(s); if (Array.isArray(a)) return a.join('|'); } catch (e) {} }
+      return s;
+    }
+    default: return v;
+  }
+}
+
+/* Load a table and return it in the old sheet shape: [header, ...rows] */
+async function dbLoad(t) {
+  const table = await resolveTable(t);
+  const spec = TABLE_SPECS[t];
+  const fields = tableFields(t);
+  const keyCol = dbCol(t, spec.key);
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await sbClient().from(table).select('*').order(keyCol).range(from, from + PAGE - 1);
+    if (error) throw new Error(t + ': ' + error.message);
+    rows.push.apply(rows, data);
+    if (data.length < PAGE) break;
+  }
+  return [fields].concat(rows.map(r => fields.map(f => fromDbValue(spec.kinds[f], r[dbCol(t, f)]))));
+}
+
+/* ── Change tracking ──
+   _snap holds what this tab last loaded from or saved to Supabase, per row.
+   A save only upserts rows that changed and only deletes rows this tab removed,
+   so a stale tab can no longer overwrite (or wipe) other people's edits. */
+const _snap = {};
+const _loadedTables = new Set();
+function rowsToDbRecords(t, rows) {
+  const spec = TABLE_SPECS[t];
+  const skip = _skipCols[t] || new Set();
+  const keyCol = dbCol(t, spec.key);
+  const hdr = rows[0], data = rows.slice(1);
+  return data.map(r => {
+    const rec = {};
+    hdr.forEach((f, i) => { if (!skip.has(f)) rec[dbCol(t, f)] = toDbValue(spec.kinds[f], r[i]); });
+    return rec;
+  }).filter(rec => rec[keyCol] !== null && rec[keyCol] !== undefined && rec[keyCol] !== '');
+}
+function primeSnapshot(t, rows) {
+  const keyCol = dbCol(t, TABLE_SPECS[t].key);
+  const m = new Map();
+  rowsToDbRecords(t, rows).forEach(rec => m.set(String(rec[keyCol]), JSON.stringify(rec)));
+  _snap[t] = m;
+  _loadedTables.add(t);
+}
+function planSync(t, rows) {
+  const keyCol = dbCol(t, TABLE_SPECS[t].key);
+  const prev = _snap[t] || new Map();
+  const cur = new Map();
+  rowsToDbRecords(t, rows).forEach(rec => cur.set(String(rec[keyCol]), rec));
+  const upserts = [], deletes = [];
+  cur.forEach((rec, k) => { if (prev.get(k) !== JSON.stringify(rec)) upserts.push(rec); });
+  prev.forEach((_, k) => { if (!cur.has(k)) deletes.push(k); });
+  return { t: t, keyCol: keyCol, upserts: upserts, deletes: deletes };
+}
+
+/* Saves are queued so two saves never run against Supabase at the same time. */
+let _dbQueue = Promise.resolve();
+let _dbBusy = 0;
+function dbRun(fn) {
+  _dbBusy++;
+  const run = _dbQueue.then(fn).finally(() => { _dbBusy--; });
+  _dbQueue = run.catch(() => {});
+  return run;
+}
+function dbSyncMany(tasks) { return dbRun(() => _dbSyncMany(tasks)); }
+async function _dbSyncMany(tasks) {
+  const failed = new Set();
+  const plans = [];
+  tasks.forEach(task => {
+    if (!_loadedTables.has(task.name)) { failed.add(task.name); console.error('Not saved [' + task.name + ']: table was never loaded'); return; }
+    try { plans.push(planSync(task.name, task.rows)); }
+    catch (e) { failed.add(task.name); console.error('Save error [' + task.name + ']:', e); }
+  });
+  plans.sort((a, b) => SYNC_ORDER.indexOf(a.t) - SYNC_ORDER.indexOf(b.t));
+
+  for (const p of plans) {
+    if (!p.upserts.length) continue;
+    try {
+      for (let i = 0; i < p.upserts.length; i += 500) {
+        const { error } = await sbClient().from(dbTable(p.t)).upsert(p.upserts.slice(i, i + 500), { onConflict: p.keyCol });
+        if (error) throw error;
+      }
+      const snap = _snap[p.t];
+      p.upserts.forEach(rec => snap.set(String(rec[p.keyCol]), JSON.stringify(rec)));
+    } catch (e) { failed.add(p.t); console.error('Save error [' + p.t + ']:', e); }
+  }
+  for (const p of plans.slice().reverse()) {
+    if (!p.deletes.length || failed.has(p.t)) continue;
+    try {
+      for (let i = 0; i < p.deletes.length; i += 200) {
+        const batch = p.deletes.slice(i, i + 200);
+        const { data, error } = await sbClient().from(dbTable(p.t)).delete().in(p.keyCol, batch).select(p.keyCol);
+        if (error) throw error;
+        if (!data || !data.length) console.warn('Delete [' + p.t + '] removed 0 rows. If the rows are still in Supabase, check its row level security delete policy.', batch);
+      }
+      p.deletes.forEach(k => _snap[p.t].delete(k));
+    } catch (e) { failed.add(p.t); console.error('Delete error [' + p.t + ']:', e); }
+  }
+  return Array.from(failed);
+}
 
 /* ── Sync state ── */
 let syncing = false;
 let pendingSave = false;
+let dbReady = false;
 
 function showToast(msg, isError) {
   const t = document.getElementById('sync-toast');
@@ -370,7 +601,7 @@ function showToast(msg, isError) {
     ? `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="6" stroke="#f87171" stroke-width="1.5"/><path d="M7 4v3M7 9.5v.5" stroke="#f87171" stroke-width="1.5" stroke-linecap="round"/></svg> ${msg}`
     : `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><polyline points="2,7 6,11 12,3" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg> ${msg}`;
   t.style.opacity = '1';
-  setTimeout(() => t.style.opacity = '0', 3000);
+  setTimeout(() => t.style.opacity = '0', isError ? 6000 : 3000);
 }
 
 function showSyncBar() {
@@ -378,30 +609,8 @@ function showSyncBar() {
   if(b) { b.style.transform = 'scaleX(1)'; setTimeout(() => b.style.transform = 'scaleX(0)', 600); }
 }
 
-/* ── Apps Script Web App helpers ── */
-const APPS_URL = 'https://script.google.com/macros/s/AKfycbxb3XtUDX04nYyyRvCxq7LuQN7OG3DQbR6jBFsCacmVNiiHEGR3jbJa2AnX722Lq4Lr/exec';
-
-async function sheetsGet(sheetName) {
-  const url = APPS_URL + '?sheet=' + encodeURIComponent(sheetName);
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('GET failed: ' + r.status);
-  const d = await r.json();
-  if (d.error) throw new Error(d.error);
-  return d.values || [];
-}
-
-async function sheetsUpdate(sheetName, values, notify) {
-  const body = { sheet: sheetName, values };
-  if (notify && notify.length) body.notify = notify;
-  const r = await fetch(APPS_URL, {
-    method: 'POST',
-    headers: {'Content-Type': 'text/plain'},
-    body: JSON.stringify(body)
-  });
-  if (!r.ok) throw new Error('POST failed: ' + r.status);
-  const d = await r.json();
-  if (d.error) throw new Error(d.error);
-  return d;
+function notReadyToast() {
+  showToast('Not saved: the board could not load from Supabase. Reload the page.', true);
 }
 
 /* ── Notification helpers ── */
@@ -421,6 +630,20 @@ function buildNotification(task, type, projectName) {
     priority:    task.priority || '',
     type:        type
   };
+}
+
+/* Assignment emails still go through the Apps Script web app (email only, no data). */
+async function sendNotifications(list) {
+  if (!list || !list.length) return;
+  try {
+    await fetch(APPS_URL, {
+      method: 'POST',
+      headers: {'Content-Type': 'text/plain'},
+      body: JSON.stringify({ notifyOnly: true, notify: list })
+    });
+  } catch (e) {
+    console.error('Assignment email failed:', e);
+  }
 }
 
 /* ── Serialisation helpers ── */
@@ -477,12 +700,9 @@ function todosToRows(todos) {
 function parseBool(v) { return v === true || v === 'true' || v === 'TRUE'; }
 
 function toPlainDateStr(v) {
-  // Google Sheets sometimes auto-converts a plain "yyyy-MM-dd" string into
-  // a real Date-typed cell. Apps Script then returns that back as a full
-  // ISO datetime (e.g. "2026-09-30T04:00:00.000Z"), which breaks
-  // <input type="date"> (browsers silently reject anything but yyyy-MM-dd)
-  // and clears the field. Strip everything from "T" onward so we always
-  // work with a clean date string no matter how Sheets stored it.
+  // Normalises any date value to plain "yyyy-MM-dd" (what <input type="date">
+  // needs). Supabase date columns already return that shape; this also covers
+  // timestamp columns and any values carried over from the Google Sheets era.
   if (!v) return '';
   var s = String(v);
   var t = s.indexOf('T');
@@ -576,23 +796,35 @@ function trainingTodosToRows(todos) {
   return rows;
 }
 
-/* ── Load all data from Google Sheets ── */
-async function loadState() {
+/* Everything the board saves, table by table, in the old sheet shape. */
+function buildSaveTasks() {
+  const allTodos = state.projects.flatMap(p =>
+    (p.todos||[]).map(t => ({...t, projectId: p.id}))
+  );
+  const allTrainTodos = (state.trainings||[]).flatMap(tr =>
+    (tr.todos||[]).map(t => ({...t, trainingId: tr.id}))
+  );
+  return [
+    { name:'Projects',      rows: projectsToRows(state.projects) },
+    { name:'Todos',         rows: todosToRows(allTodos) },
+    { name:'AdHocTasks',    rows: adHocToRows(state.adHocTasks||[]) },
+    { name:'Goals',         rows: goalsToRows(state.teamGoals||[]) },
+    { name:'ExcelReports',  rows: excelReportsToRows(state.excelReports||[]) },
+    { name:'Trainings',     rows: trainingsToRows(state.trainings||[]) },
+    { name:'TrainingTodos', rows: trainingTodosToRows(allTrainTodos) },
+    { name:'ProjectGroups', rows: [['name'], ...(state.projectGroups||[]).map(g=>[g])] },
+    { name:'TimeLog',       rows: timeLogToRows(ttMergedLog()) }
+  ];
+}
+
+/* ── Load all data from Supabase ── */
+function loadState() { return dbRun(_loadState); }
+async function _loadState() {
   showToast('Loading data…', false);
   try {
-    const [projRows, todoRows, adHocRows, goalRows, excelRows, trainRows, trainTodoRows, timeLogRows] = await Promise.all([
-      sheetsGet('Projects'),
-      sheetsGet('Todos'),
-      sheetsGet('AdHocTasks'),
-      sheetsGet('Goals'),
-      sheetsGet('ExcelReports'),
-      sheetsGet('Trainings'),
-      sheetsGet('TrainingTodos'),
-      sheetsGet('TimeLog'),
-    ]);
+    const [projRows, todoRows, adHocRows, goalRows, excelRows, trainRows, trainTodoRows, timeLogRows, pgRows] = await Promise.all(TABLE_ORDER.map(dbLoad));
 
     state.projects = rowsToProjects(projRows);
-    if (!state.projects.length) state.projects = DEFAULT_PROJECTS.map(p => ({...p}));
 
     const allTodos = rowsToTodos(todoRows);
     state.projects.forEach(p => {
@@ -603,14 +835,13 @@ async function loadState() {
     state.teamGoals  = rowsToGoals(goalRows);
     state.excelReports = rowsToExcelReports(excelRows);
 
-    // Load time log — keep ALL historical entries, show only today in the UI
+    // Load time log: keep ALL historical entries, show only the active date in the UI
+    // (the active date is today unless the Time Tracker date picker is on another day)
     const allTimeLog = rowsToTimeLog(timeLogRows);
     tt.allEntries = allTimeLog;
-    const todayISO = (function(){ var n=new Date(); return n.getFullYear()+'-'+(n.getMonth()+1<10?'0':'')+(n.getMonth()+1)+'-'+(n.getDate()<10?'0':'')+n.getDate(); })();
+    const activeISO = ttGetActiveDateStr();
     tt.entries = allTimeLog.filter(function(e){
-      var d = new Date(e.startTime);
-      var ds = d.getFullYear()+'-'+(d.getMonth()+1<10?'0':'')+(d.getMonth()+1)+'-'+(d.getDate()<10?'0':'')+d.getDate();
-      return ds === todayISO;
+      return ttLocalISO(new Date(e.startTime)) === activeISO;
     });
 
     const allTrainings = rowsToTrainings(trainRows);
@@ -618,76 +849,54 @@ async function loadState() {
     allTrainings.forEach(t => { t.todos = allTrainTodos.filter(td => td.trainingId === t.id); });
     state.trainings = allTrainings;
 
-    // Load project groups (stored as single-column values)
-    try {
-      const pgRows = await sheetsGet('ProjectGroups');
-      if (pgRows && pgRows.length > 1) {
-        state.projectGroups = pgRows.slice(1).map(r => r[0]).filter(Boolean);
-      }
-    } catch(e) { /* sheet may not exist yet, use defaults */ }
+    // Project groups (single "name" column). If the table is empty, keep the defaults.
+    const groupsFromDb = pgRows.length > 1;
+    if (groupsFromDb) state.projectGroups = pgRows.slice(1).map(r => r[0]).filter(Boolean);
 
+    // Remember exactly what was loaded, so saves only send real changes.
+    buildSaveTasks().forEach(task => {
+      primeSnapshot(task.name, (task.name === 'ProjectGroups' && !groupsFromDb) ? [['name']] : task.rows);
+    });
+    dbReady = true;
+
+    if (_missingCols.length && !_warnedMissing) {
+      _warnedMissing = true;
+      console.warn('These board fields have no matching Supabase column and will not be loaded or saved. Add the columns, or map them in COLUMN_NAMES at the top of the script:', _missingCols);
+      showToast('Some fields have no matching Supabase column. See the browser console.', true);
+      return;
+    }
     showToast('Data loaded', false);
   } catch(e) {
     console.error('Load error:', e);
-    showToast('Could not load from Google Sheets — using demo data', true);
-    state.projects = DEFAULT_PROJECTS.map(p => ({...p}));
+    showToast(dbReady
+      ? 'Refresh from Supabase failed. Showing the last loaded data.'
+      : 'Could not load from Supabase: ' + esc(e.message || String(e)), true);
   }
 }
 
-/* ── Save all state to Google Sheets ── */
+/* ── Save changes to Supabase ── */
 async function saveState() {
+  if (!dbReady) { notReadyToast(); return; }
   if (syncing) { pendingSave = true; return; }
   syncing = true;
   pendingSave = false;
   showSyncBar();
 
-  // Flatten todos with projectId
-  const allTodos = state.projects.flatMap(p =>
-    (p.todos||[]).map(t => ({...t, projectId: p.id}))
-  );
-  // Flatten training todos with trainingId
-  const allTrainTodos = (state.trainings||[]).flatMap(tr =>
-    (tr.todos||[]).map(t => ({...t, trainingId: tr.id}))
-  );
+  // Each table saves independently (fault isolation) so one bad table can't
+  // silently fail while everything else saves fine.
+  const failures = await dbSyncMany(buildSaveTasks());
 
-  // Each sheet saves independently (fault isolation, same idea as the
-  // safeGet pattern used on load) so one bad sheet can't silently fail
-  // while everything else saves fine, masking which sheet actually broke.
-  const saveTasks = [
-    { name:'Projects',      fn:() => sheetsUpdate('Projects', projectsToRows(state.projects)) },
-    { name:'Todos',         fn:() => sheetsUpdate('Todos', todosToRows(allTodos), state._pendingNotify||[]) },
-    { name:'AdHocTasks',    fn:() => sheetsUpdate('AdHocTasks', adHocToRows(state.adHocTasks||[]), state._pendingAdHocNotify||[]) },
-    { name:'Goals',         fn:() => sheetsUpdate('Goals', goalsToRows(state.teamGoals||[])) },
-    { name:'ExcelReports',  fn:() => sheetsUpdate('ExcelReports', excelReportsToRows(state.excelReports||[])) },
-    { name:'Trainings',     fn:() => sheetsUpdate('Trainings', trainingsToRows(state.trainings||[])) },
-    { name:'TrainingTodos', fn:() => sheetsUpdate('TrainingTodos', trainingTodosToRows(allTrainTodos), state._pendingTrainingNotify||[]) },
-    { name:'ProjectGroups', fn:() => sheetsUpdate('ProjectGroups', [['name'], ...(state.projectGroups||[]).map(g=>[g])]) },
-    { name:'TimeLog',       fn:() => {
-        // Save full time log history (not just today) — use active date, not hardcoded today
-        var activeDateStr = ttActiveDateLocalStr();
-        var historical = (tt.allEntries||[]).filter(function(e){ return new Date(e.startTime).toLocaleDateString() !== activeDateStr; });
-        var fullLog = historical.concat(tt.entries);
-        tt.allEntries = fullLog;
-        return sheetsUpdate('TimeLog', timeLogToRows(fullLog));
-      } }
-  ];
-
-  const results = await Promise.allSettled(saveTasks.map(t => t.fn()));
-  const failures = [];
-  results.forEach((r, i) => {
-    if (r.status === 'rejected') {
-      failures.push(saveTasks[i].name);
-      console.error('Save error [' + saveTasks[i].name + ']:', r.reason);
-    }
-  });
+  // Send assignment emails only for tables that saved
+  const notify = [];
+  if (failures.indexOf('Todos') === -1)         { notify.push(...(state._pendingNotify||[]));         state._pendingNotify = []; }
+  if (failures.indexOf('AdHocTasks') === -1)    { notify.push(...(state._pendingAdHocNotify||[]));    state._pendingAdHocNotify = []; }
+  if (failures.indexOf('TrainingTodos') === -1) { notify.push(...(state._pendingTrainingNotify||[])); state._pendingTrainingNotify = []; }
+  sendNotifications(notify);
 
   if (!failures.length) {
-    state._pendingNotify = [];
-    state._pendingAdHocNotify = [];
-    state._pendingTrainingNotify = [];
-    showToast('Saved to Google Sheets ✓', false);
+    showToast('Saved ✓', false);
   } else {
-    showToast('Save failed: ' + failures.join(', ') + ' — see console', true);
+    showToast('Save failed: ' + failures.join(', ') + ' (see console)', true);
   }
 
   syncing = false;
@@ -736,7 +945,7 @@ const DEFAULT_PROJECTS = [
     ]}
 ];
 
-/* Storage is handled by Google Sheets API above */
+/* Storage is handled by the Supabase data layer above */
 
 
 
@@ -2692,14 +2901,14 @@ function toggleAdHoc(tid) {
 }
 
 async function saveAdHocTasks() {
-  try {
-    showSyncBar();
-    await sheetsUpdate('AdHocTasks', adHocToRows(state.adHocTasks||[]));
-    showToast('Saved ✓', false);
-  } catch(e) {
-    console.error('AdHocTasks save error:', e);
-    showToast('Save failed — AdHoc task not saved', true);
-  }
+  if (!dbReady) { notReadyToast(); return; }
+  showSyncBar();
+  const failures = await dbSyncMany([{ name:'AdHocTasks', rows: adHocToRows(state.adHocTasks||[]) }]);
+  if (failures.length) { showToast('Save failed: Ad Hoc task not saved (see console)', true); return; }
+  const notify = state._pendingAdHocNotify || [];
+  state._pendingAdHocNotify = [];
+  sendNotifications(notify);
+  showToast('Saved ✓', false);
 }
 function deleteAdHoc(tid) {
   openConfirm('Delete this task? This cannot be undone.', function() {
@@ -3128,7 +3337,7 @@ function saveEditTodo(pid,tid) {
 }
 
 /* ════════════════════════════════════════
-   TIME TRACKER — Google Sheets integration
+   TIME TRACKER (saved to the Supabase TimeLog table)
    ════════════════════════════════════════ */
 
 function rowsToTimeLog(rows) {
@@ -3147,7 +3356,7 @@ function timeLogToRows(entries) {
   const rows = [hdr];
   (entries||[]).forEach(function(e) {
     const c = e.checks||{};
-    rows.push([e.id, new Date(e.startTime).toLocaleDateString(), e.startTime, e.endTime, e.task||'', e.cat||'', e.owner||'', e.duration||0, e.rock||'', e.project||'', e.adHocId||'', e.adHocText||'', e.legacyId||'', e.legacyName||'', String(!!c.rock), String(!!c.issue), String(!!c.project), String(!!c.task), e.desc||'']);
+    rows.push([e.id, ttLocalISO(new Date(e.startTime)), e.startTime, e.endTime, e.task||'', e.cat||'', e.owner||'', e.duration||0, e.rock||'', e.project||'', e.adHocId||'', e.adHocText||'', e.legacyId||'', e.legacyName||'', String(!!c.rock), String(!!c.issue), String(!!c.project), String(!!c.task), e.desc||'']);
   });
   return rows;
 }
@@ -3255,7 +3464,7 @@ function ttRefreshDropdowns() {
 function ttBuildAdHocOpts(sel){var tasks=(state.adHocTasks||[]).filter(function(t){return !t.done;});if(!tasks.length)return'<option value="">— No open Ad Hoc tasks —</option>';var html='<option value="">— Ad Hoc Task (optional) —</option>';tasks.forEach(function(t){var label=t.text+(t.owner?' ['+t.owner+']':'')+(t.priority?' · '+t.priority:'');html+='<option value="'+ttEsc(t.id)+'"'+(t.id===sel?' selected':'')+'>'+ttEsc(label)+'</option>';});return html;}
 function ttBuildLegacyOpts(ownerFilter, sel) {
   var reports = (state.excelReports || []).filter(function(r) {
-    return !ownerFilter || r.owner === ownerFilter || !r.owner;
+    return r.id === sel || !ownerFilter || r.owner === ownerFilter || !r.owner;
   });
   if (!reports.length) return '<option value="">— No legacy reports —</option>';
   var html = '<option value="">— Legacy Report (optional) —</option>';
@@ -3268,23 +3477,24 @@ function ttUpdateCheck(key){var cb=document.getElementById('tt-chk-'+key),lbl=do
 function ttGetChecks(){var r={};TT_CHECKS.forEach(function(k){var el=document.getElementById('tt-chk-'+k);r[k]=el?el.checked:false;});return r;}
 function ttResetChecks(){TT_CHECKS.forEach(function(k){var el=document.getElementById('tt-chk-'+k),lbl=document.getElementById('tt-lbl-'+k);if(el)el.checked=false;if(lbl)lbl.classList.remove('tt-check-active-'+k);});}
 
+function ttLocalISO(d){ return d.getFullYear()+'-'+ttPad(d.getMonth()+1)+'-'+ttPad(d.getDate()); }
+
+// Full time log = every entry not on the active date + the active date's current entries
+function ttMergedLog(){
+  var activeDateStr = ttGetActiveDateStr(); // YYYY-MM-DD — unambiguous
+  var historical = (tt.allEntries||[]).filter(function(e){
+    return ttLocalISO(new Date(e.startTime)) !== activeDateStr;
+  });
+  var fullLog = historical.concat(tt.entries);
+  tt.allEntries = fullLog;
+  return fullLog;
+}
+
 async function ttSaveToSheets(){
-  try {
-    // Merge: take all entries NOT from the active date, then add the active date's current entries
-    var activeDateStr = ttGetActiveDateStr(); // YYYY-MM-DD — unambiguous
-    var historical = (tt.allEntries||[]).filter(function(e){
-      var d = new Date(e.startTime);
-      var ds = d.getFullYear()+'-'+ttPad(d.getMonth()+1)+'-'+ttPad(d.getDate());
-      return ds !== activeDateStr;
-    });
-    var fullLog = historical.concat(tt.entries);
-    tt.allEntries = fullLog;
-    await sheetsUpdate('TimeLog', timeLogToRows(fullLog));
-    showToast('Time log saved ✓', false);
-  } catch(e) {
-    console.error('TimeLog save error:', e);
-    showToast('Time log save failed', true);
-  }
+  if (!dbReady) { notReadyToast(); return; }
+  var failures = await dbSyncMany([{ name:'TimeLog', rows: timeLogToRows(ttMergedLog()) }]);
+  if (failures.length) showToast('Time log save failed (see console)', true);
+  else showToast('Time log saved ✓', false);
 }
 
 function ttSwitchDate(val){
@@ -3356,11 +3566,11 @@ function ttRenderLog(){var list=document.getElementById('tt-logList');if(!list)r
         +'<option value="">— Owner —</option>'
         +'<option value="Manager"'+(e.owner==="Manager"?' selected':'')+'>Manager</option>'
         +'<option value="Analyst"'+(e.owner==="Analyst"?' selected':'')+'>Analyst</option>'
-        +'</select><select id="tt-edit-rock-'+e.id+'" style="flex:1;">'+rOpts+'</select><select id="tt-edit-project-'+e.id+'" style="flex:2;">'+pOpts+'</select></div><select id="tt-edit-adhoc-'+e.id+'" style="width:100%;">'+aOpts+'</select><select id="tt-edit-legacy-'+e.id+'" style="width:100%;margin-top:8px;">\'+ttBuildLegacyOpts(e.owner||\'\'  ,e.legacyId||\'\')+\'</select><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;"><div style="display:flex;flex-direction:column;gap:2px;"><label style="font-size:11px;color:var(--text3);">Start</label><input id="tt-edit-start-'+e.id+'" type="time" value="'+ttFmtTimeInput(e.startTime)+'" style="max-width:120px;" /></div><div style="display:flex;flex-direction:column;gap:2px;"><label style="font-size:11px;color:var(--text3);">End</label><input id="tt-edit-end-'+e.id+'" type="time" value="'+ttFmtTimeInput(e.endTime)+'" style="max-width:120px;" /></div></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;">';TT_CHECKS.forEach(function(k){html+='<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);"><input type="checkbox" id="tt-edit-chk-'+k+'-'+e.id+'" '+(c[k]?'checked':'')+' /> '+TT_CHECK_FULL[k]+'</label>';});html+='</div><textarea id="tt-edit-desc-'+e.id+'" style="width:100%;font-size:13px;font-family:inherit;min-height:56px;resize:vertical;border:1px solid var(--border2);border-radius:var(--radius-sm);padding:7px 10px;" placeholder="Description…">'+ttEsc(e.desc||'')+'</textarea><div style="display:flex;gap:6px;"><button class="btn btn-primary btn-sm" onclick="ttSaveEdit('+e.id+')">Save</button><button class="btn btn-sm" onclick="ttCancelEdit()">Cancel</button></div></div></div>';}else{html+='<div style="border-bottom:1px solid var(--border);"><div style="display:flex;align-items:center;padding:10px 1.25rem;gap:8px;flex-wrap:wrap;"><span class="tt-tag '+TT_CAT_TAGS[e.cat]+'">'+ttEsc(TT_CAT_LABELS[e.cat]||e.cat)+'</span>';if(c.rock)html+='<span class="tt-tag tt-tag-rock">Rock</span>';if(c.issue)html+='<span class="tt-tag tt-tag-issue">Issue</span>';if(c.project)html+='<span class="tt-tag tt-tag-proj">Project</span>';if(c.task)html+='<span class="tt-tag tt-tag-task">Task</span>';html+='<span style="flex:1;font-size:14px;color:var(--text);min-width:100px;">'+ttEsc(e.task)+'</span><span style="font-size:12px;color:var(--text3);white-space:nowrap;">'+ttFmtTime(e.startTime)+' – '+ttFmtTime(e.endTime)+'</span><span style="font-weight:600;font-size:13px;min-width:52px;text-align:right;white-space:nowrap;">'+ttFmtDur(e.duration)+'</span><button class="btn btn-sm btn-edit btn-icon" onclick="ttStartEdit('+e.id+')" title="Edit">✎</button><button class="btn btn-sm btn-danger btn-icon" onclick="ttDeleteEntry('+e.id+')" title="Delete">✕</button></div>';var metaParts=[];if(e.rock)metaParts.push('Rock: '+ttEsc(e.rock));if(e.project)metaParts.push('Project: '+ttEsc(TT_PROJECT_DISPLAY[e.project]||e.project));if(e.owner)metaParts.push('Owner: '+ttEsc(e.owner));if(e.legacyName)metaParts.push('Legacy: '+ttEsc(e.legacyName));if(e.adHocText)metaParts.push('Ad Hoc: '+ttEsc(e.adHocText));if(metaParts.length)html+='<div style="padding:0 1.25rem 6px;font-size:12px;color:var(--text3);">'+metaParts.join(' &nbsp;·&nbsp; ')+'</div>';if(e.desc)html+='<div style="padding:0 1.25rem 10px;font-size:13px;color:var(--text2);line-height:1.5;">'+ttEsc(e.desc)+'</div>';html+='</div>';}}list.innerHTML=html;ttUpdateSummary();}
+        +'</select><select id="tt-edit-rock-'+e.id+'" style="flex:1;">'+rOpts+'</select><select id="tt-edit-project-'+e.id+'" style="flex:2;">'+pOpts+'</select></div><select id="tt-edit-adhoc-'+e.id+'" style="width:100%;">'+aOpts+'</select><select id="tt-edit-legacy-'+e.id+'" style="width:100%;margin-top:8px;">'+ttBuildLegacyOpts(e.owner||'',e.legacyId||'')+'</select><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;"><div style="display:flex;flex-direction:column;gap:2px;"><label style="font-size:11px;color:var(--text3);">Start</label><input id="tt-edit-start-'+e.id+'" type="time" value="'+ttFmtTimeInput(e.startTime)+'" style="max-width:120px;" /></div><div style="display:flex;flex-direction:column;gap:2px;"><label style="font-size:11px;color:var(--text3);">End</label><input id="tt-edit-end-'+e.id+'" type="time" value="'+ttFmtTimeInput(e.endTime)+'" style="max-width:120px;" /></div></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;">';TT_CHECKS.forEach(function(k){html+='<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);"><input type="checkbox" id="tt-edit-chk-'+k+'-'+e.id+'" '+(c[k]?'checked':'')+' /> '+TT_CHECK_FULL[k]+'</label>';});html+='</div><textarea id="tt-edit-desc-'+e.id+'" style="width:100%;font-size:13px;font-family:inherit;min-height:56px;resize:vertical;border:1px solid var(--border2);border-radius:var(--radius-sm);padding:7px 10px;" placeholder="Description…">'+ttEsc(e.desc||'')+'</textarea><div style="display:flex;gap:6px;"><button class="btn btn-primary btn-sm" onclick="ttSaveEdit('+e.id+')">Save</button><button class="btn btn-sm" onclick="ttCancelEdit()">Cancel</button></div></div></div>';}else{html+='<div style="border-bottom:1px solid var(--border);"><div style="display:flex;align-items:center;padding:10px 1.25rem;gap:8px;flex-wrap:wrap;"><span class="tt-tag '+TT_CAT_TAGS[e.cat]+'">'+ttEsc(TT_CAT_LABELS[e.cat]||e.cat)+'</span>';if(c.rock)html+='<span class="tt-tag tt-tag-rock">Rock</span>';if(c.issue)html+='<span class="tt-tag tt-tag-issue">Issue</span>';if(c.project)html+='<span class="tt-tag tt-tag-proj">Project</span>';if(c.task)html+='<span class="tt-tag tt-tag-task">Task</span>';html+='<span style="flex:1;font-size:14px;color:var(--text);min-width:100px;">'+ttEsc(e.task)+'</span><span style="font-size:12px;color:var(--text3);white-space:nowrap;">'+ttFmtTime(e.startTime)+' – '+ttFmtTime(e.endTime)+'</span><span style="font-weight:600;font-size:13px;min-width:52px;text-align:right;white-space:nowrap;">'+ttFmtDur(e.duration)+'</span><button class="btn btn-sm btn-edit btn-icon" onclick="ttStartEdit('+e.id+')" title="Edit">✎</button><button class="btn btn-sm btn-danger btn-icon" onclick="ttDeleteEntry('+e.id+')" title="Delete">✕</button></div>';var metaParts=[];if(e.rock)metaParts.push('Rock: '+ttEsc(e.rock));if(e.project)metaParts.push('Project: '+ttEsc(TT_PROJECT_DISPLAY[e.project]||e.project));if(e.owner)metaParts.push('Owner: '+ttEsc(e.owner));if(e.legacyName)metaParts.push('Legacy: '+ttEsc(e.legacyName));if(e.adHocText)metaParts.push('Ad Hoc: '+ttEsc(e.adHocText));if(metaParts.length)html+='<div style="padding:0 1.25rem 6px;font-size:12px;color:var(--text3);">'+metaParts.join(' &nbsp;·&nbsp; ')+'</div>';if(e.desc)html+='<div style="padding:0 1.25rem 10px;font-size:13px;color:var(--text2);line-height:1.5;">'+ttEsc(e.desc)+'</div>';html+='</div>';}}list.innerHTML=html;ttUpdateSummary();}
 
 function ttUpdateSummary(){var total=0,rockTotal=0;for(var i=0;i<tt.entries.length;i++){total+=tt.entries[i].duration;if(tt.entries[i].checks&&tt.entries[i].checks.rock)rockTotal+=tt.entries[i].duration;}var h=Math.floor(total/3600),m=Math.floor((total%3600)/60);var el=document.getElementById('tt-totalToday');if(el)el.textContent=h+'h '+m+'m';var sc=document.getElementById('tt-sessionCount');if(sc)sc.textContent=tt.entries.length;var rh=Math.floor(rockTotal/3600),rm=Math.floor((rockTotal%3600)/60);var rt=document.getElementById('tt-rockTime');if(rt)rt.textContent=rh+'h '+rm+'m';var cats={},top=null,topVal=0;for(var i=0;i<tt.entries.length;i++)cats[tt.entries[i].cat]=(cats[tt.entries[i].cat]||0)+tt.entries[i].duration;for(var k in cats){if(cats[k]>topVal){topVal=cats[k];top=k;}}var tc=document.getElementById('tt-topCat');if(tc)tc.textContent=top?TT_CAT_LABELS[top]:'—';}
 
-function renderTimeTracker(){var dateStr=ttActiveDateFull();var isToday=ttIsToday();var activeDateVal=ttGetActiveDateStr();var todayVal=(function(){var n=new Date();return n.getFullYear()+'-'+ttPad(n.getMonth()+1)+'-'+ttPad(n.getDate());})();var isFuture=tt.activeDate&&(function(){var n=new Date();n.setHours(0,0,0,0);return tt.activeDate>n;}());var openAdHocCount=(state.adHocTasks||[]).filter(function(t){return !t.done;}).length;return`<style>.tt-timer{font-size:48px;font-weight:500;letter-spacing:3px;color:var(--text);margin-bottom:1rem;font-variant-numeric:tabular-nums;}.tt-timer.tt-running{color:#0F6E56;}.tt-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:8px;}.tt-check-lbl{display:flex;align-items:center;gap:7px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;font-size:13px;color:var(--text);transition:background 0.1s,border-color 0.1s;}.tt-check-lbl input{cursor:pointer;}.tt-check-active-rock{border-color:#EF9F27!important;background:#FAEEDA!important;}.tt-check-active-issue{border-color:#E24B4A!important;background:#FCEBEB!important;}.tt-check-active-project{border-color:#7F77DD!important;background:#EEEDFE!important;}.tt-check-active-task{border-color:#1D9E75!important;background:#E1F5EE!important;}.tt-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:100px;font-size:11px;font-weight:600;white-space:nowrap;}.tt-tag-pbi{background:#B5D4F4;color:#042C53;}.tt-tag-sql{background:#85B7EB;color:#042C53;}.tt-tag-dev{background:#E6F1FB;color:#0C447C;}.tt-tag-docs{background:#E1F5EE;color:#085041;}.tt-tag-meet{background:#EEEDFE;color:#3C3489;}.tt-tag-review{background:#EAF3DE;color:#27500A;}.tt-tag-admin{background:#FAEEDA;color:#633806;}.tt-tag-lunch{background:#C0DD97;color:#173404;}.tt-tag-ooo{background:#F5C4B3;color:#4A1B0C;}.tt-tag-train{background:#CECBF6;color:#26215C;}.tt-tag-traina{background:#AFA9EC;color:#26215C;}.tt-tag-other{background:#f0ede8;color:#555;}.tt-tag-rock{background:#EF9F27;color:#412402;}.tt-tag-issue{background:#F09595;color:#501313;}.tt-tag-proj{background:#AFA9EC;color:#26215C;}.tt-tag-task{background:#5DCAA5;color:#04342C;}.tt-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:10px;margin-bottom:1.25rem;}.tt-metric{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px;text-align:center;box-shadow:var(--shadow);}.tt-metric-val{font-size:20px;font-weight:600;color:var(--text);}.tt-metric-lbl{font-size:11px;color:var(--text3);margin-top:2px;text-transform:uppercase;letter-spacing:0.04em;}.btn-finish{background:#0F6E56;border-color:#0F6E56;color:#fff;}.btn-finish:hover{background:#085041;border-color:#085041;}.tt-past-banner{display:flex;align-items:center;gap:10px;border-radius:var(--radius);padding:10px 16px;margin-bottom:1rem;font-size:13px;}.tt-past-banner-icon{font-size:16px;flex-shrink:0;}</style><div class="topbar"><div class="topbar-left"><div class="breadcrumb">Data Team</div><h1>Time Tracker</h1><div class="subtitle" id="tt-date-subtitle">${dateStr}</div></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><label style="font-size:12px;font-weight:500;color:var(--text3);">Logging for:</label><input type="date" id="tt-date-picker" value="${activeDateVal}" max="" onchange="ttSwitchDate(this.value)" style="font-family:inherit;font-size:13px;padding:5px 10px;border:1px solid var(--border2);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);cursor:pointer;" />${isToday?'':'<button class="btn btn-sm" onclick="ttSwitchDate(\'\')">Back to Today</button>'}</div></div><div id="tt-past-banner" style="display:${isToday?'none':'flex'};align-items:center;gap:10px;background:${isFuture?'#EEF3FB':'#FEF3E2'};border:1px solid ${isFuture?'#9BBCE8':'#F6C87A'};color:${isFuture?'#1A4D8F':'#7A4A00'};border-radius:var(--radius);padding:10px 16px;margin-bottom:1rem;font-size:13px;"><span class="tt-past-banner-icon">${isFuture?'📆':'📅'}</span><span>You are logging time for a <strong>${isFuture?'future date':'past date'}</strong>. The live timer is disabled — use the manual start/end time fields to log entries.</span></div><div class="main-nav"><div class="main-nav-tab" onclick="goMaster()">Projects</div><div class="main-nav-tab" onclick="goAdHoc()">Ad Hoc Tasks</div><div class="main-nav-tab" onclick="goMasterTodos()">Master To Dos</div><div class="main-nav-tab" onclick="goPlanning()">Daily Planning</div><div class="main-nav-tab" onclick="goGoals()">Goals</div><div class="main-nav-tab" onclick="goExcel()">Legacy Report Tracking</div><div class="main-nav-tab" onclick="goTraining()">Training</div><div class="main-nav-tab active" onclick="goTimeTracker()">Time Tracker</div><div class="main-nav-tab" onclick="goTimeSummary()">Time Summary</div></div><div class="card"><div id="tt-timer-area" style="display:${isToday?'block':'none'};"><div class="tt-timer" id="tt-display">${ttFmtSec(tt.elapsed)}</div></div><div id="tt-manual-area" style="display:${isToday?'none':'block'};margin-bottom:8px;"><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><div style="display:flex;flex-direction:column;gap:3px;"><label style="font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:0.05em;">Start Time</label><input type="time" id="tt-manual-start" style="font-family:inherit;font-size:13px;" /></div><div style="display:flex;flex-direction:column;gap:3px;"><label style="font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:0.05em;">End Time</label><input type="time" id="tt-manual-end" style="font-family:inherit;font-size:13px;" /></div></div></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><input type="text" id="tt-taskInput" placeholder="What are you working on?" /><select id="tt-catSelect">${TT_CAT_OPTS}</select></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><select id="tt-ownerSelect" onchange="ttRefreshDropdowns()"><option value="">— Owner —</option><option value="Manager">Manager</option><option value="Analyst">Analyst</option></select><select id="tt-rockSelect">${ttBuildRockOpts("", "")}</select></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><select id="tt-adHocSelect">${ttBuildAdHocOpts('')}</select><select id="tt-projectSelect">${ttBuildProjectOpts('', '')}</select></div><div style="margin-bottom:8px;"><select id="tt-legacySelect" style="width:100%;">${ttBuildLegacyOpts('', '')}</select></div></div><div class="tt-checks"><label class="tt-check-lbl" id="tt-lbl-rock"><input type="checkbox" id="tt-chk-rock" onchange="ttUpdateCheck(\'rock\')" /> Rock Related</label><label class="tt-check-lbl" id="tt-lbl-issue"><input type="checkbox" id="tt-chk-issue" onchange="ttUpdateCheck(\'issue\')" /> Issue / Problem Solve</label><label class="tt-check-lbl" id="tt-lbl-project"><input type="checkbox" id="tt-chk-project" onchange="ttUpdateCheck(\'project\')" /> Project</label><label class="tt-check-lbl" id="tt-lbl-task"><input type="checkbox" id="tt-chk-task" onchange="ttUpdateCheck(\'task\')" /> Task</label></div><textarea id="tt-descInput" placeholder="Description (optional)…" style="width:100%;font-size:13px;font-family:inherit;min-height:60px;resize:vertical;border:1px solid var(--border2);border-radius:var(--radius-sm);padding:8px 10px;margin-bottom:8px;"></textarea><div style="display:flex;gap:8px;flex-wrap:wrap;">${isToday?`<button class="btn btn-primary" id="tt-startBtn" onclick="ttStartTimer()" ${tt.running?'disabled':''}>Start</button><button class="btn" id="tt-stopBtn" onclick="ttStopTimer()" ${!tt.running?'disabled':''}>Stop &amp; log</button><button class="btn" onclick="ttDiscardTimer()">Discard</button>`:'<button class="btn btn-primary" onclick="ttLogManualEntry()">Log Entry</button><button class="btn" onclick="ttResetTimer()">Clear</button>'}</div></div><div class="tt-metrics"><div class="tt-metric"><div class="tt-metric-val" id="tt-totalToday">0h 0m</div><div class="tt-metric-lbl">${isToday?'Today':'That day'}</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-sessionCount">0</div><div class="tt-metric-lbl">Sessions</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-rockTime">0h 0m</div><div class="tt-metric-lbl">Rock time</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-topCat">—</div><div class="tt-metric-lbl">Top category</div></div></div><div class="card" style="padding:0;overflow:hidden;"><div style="padding:12px 1.25rem;font-size:13px;font-weight:600;color:var(--text2);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><span id="tt-log-header-date">${isToday?"Today\'s log":(tt.activeDate?tt.activeDate.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'})+' log':'Log')}</span><button class="btn btn-sm" onclick="ttExportExcel()">Download Excel</button></div><div id="tt-logList"><div style="padding:2rem;text-align:center;color:var(--text3);font-size:14px;">No sessions yet — ${isToday?'start the timer to log time.':'add entries using the form above.'}</div></div></div><div id="tt-finishConfirm" style="display:none;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:1.25rem;margin-bottom:1rem;box-shadow:var(--shadow);"><p style="font-size:14px;color:var(--text2);margin-bottom:1rem;">You have <strong id="tt-finishCount">0</strong> entries totalling <strong id="tt-finishTotal">0h 0m</strong>. Clicking <strong>Save &amp; Finish</strong> will download a CSV and sync to Google Sheets.</p><div style="display:flex;gap:8px;"><button class="btn btn-finish" onclick="ttSaveAndFinish()">Save &amp; Finish</button><button class="btn" onclick="ttCancelFinish()">Cancel</button></div></div><div style="display:flex;justify-content:flex-end;padding:1rem 0 0;"><button class="btn btn-finish" onclick="ttShowFinish()">Finish Day</button></div>`;}
+function renderTimeTracker(){var dateStr=ttActiveDateFull();var isToday=ttIsToday();var activeDateVal=ttGetActiveDateStr();var todayVal=(function(){var n=new Date();return n.getFullYear()+'-'+ttPad(n.getMonth()+1)+'-'+ttPad(n.getDate());})();var isFuture=tt.activeDate&&(function(){var n=new Date();n.setHours(0,0,0,0);return tt.activeDate>n;}());var openAdHocCount=(state.adHocTasks||[]).filter(function(t){return !t.done;}).length;return`<style>.tt-timer{font-size:48px;font-weight:500;letter-spacing:3px;color:var(--text);margin-bottom:1rem;font-variant-numeric:tabular-nums;}.tt-timer.tt-running{color:#0F6E56;}.tt-checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:8px;}.tt-check-lbl{display:flex;align-items:center;gap:7px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;font-size:13px;color:var(--text);transition:background 0.1s,border-color 0.1s;}.tt-check-lbl input{cursor:pointer;}.tt-check-active-rock{border-color:#EF9F27!important;background:#FAEEDA!important;}.tt-check-active-issue{border-color:#E24B4A!important;background:#FCEBEB!important;}.tt-check-active-project{border-color:#7F77DD!important;background:#EEEDFE!important;}.tt-check-active-task{border-color:#1D9E75!important;background:#E1F5EE!important;}.tt-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:100px;font-size:11px;font-weight:600;white-space:nowrap;}.tt-tag-pbi{background:#B5D4F4;color:#042C53;}.tt-tag-sql{background:#85B7EB;color:#042C53;}.tt-tag-dev{background:#E6F1FB;color:#0C447C;}.tt-tag-docs{background:#E1F5EE;color:#085041;}.tt-tag-meet{background:#EEEDFE;color:#3C3489;}.tt-tag-review{background:#EAF3DE;color:#27500A;}.tt-tag-admin{background:#FAEEDA;color:#633806;}.tt-tag-lunch{background:#C0DD97;color:#173404;}.tt-tag-ooo{background:#F5C4B3;color:#4A1B0C;}.tt-tag-train{background:#CECBF6;color:#26215C;}.tt-tag-traina{background:#AFA9EC;color:#26215C;}.tt-tag-other{background:#f0ede8;color:#555;}.tt-tag-rock{background:#EF9F27;color:#412402;}.tt-tag-issue{background:#F09595;color:#501313;}.tt-tag-proj{background:#AFA9EC;color:#26215C;}.tt-tag-task{background:#5DCAA5;color:#04342C;}.tt-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:10px;margin-bottom:1.25rem;}.tt-metric{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px;text-align:center;box-shadow:var(--shadow);}.tt-metric-val{font-size:20px;font-weight:600;color:var(--text);}.tt-metric-lbl{font-size:11px;color:var(--text3);margin-top:2px;text-transform:uppercase;letter-spacing:0.04em;}.btn-finish{background:#0F6E56;border-color:#0F6E56;color:#fff;}.btn-finish:hover{background:#085041;border-color:#085041;}.tt-past-banner{display:flex;align-items:center;gap:10px;border-radius:var(--radius);padding:10px 16px;margin-bottom:1rem;font-size:13px;}.tt-past-banner-icon{font-size:16px;flex-shrink:0;}</style><div class="topbar"><div class="topbar-left"><div class="breadcrumb">Data Team</div><h1>Time Tracker</h1><div class="subtitle" id="tt-date-subtitle">${dateStr}</div></div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><label style="font-size:12px;font-weight:500;color:var(--text3);">Logging for:</label><input type="date" id="tt-date-picker" value="${activeDateVal}" max="" onchange="ttSwitchDate(this.value)" style="font-family:inherit;font-size:13px;padding:5px 10px;border:1px solid var(--border2);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);cursor:pointer;" />${isToday?'':'<button class="btn btn-sm" onclick="ttSwitchDate(\'\')">Back to Today</button>'}</div></div><div id="tt-past-banner" style="display:${isToday?'none':'flex'};align-items:center;gap:10px;background:${isFuture?'#EEF3FB':'#FEF3E2'};border:1px solid ${isFuture?'#9BBCE8':'#F6C87A'};color:${isFuture?'#1A4D8F':'#7A4A00'};border-radius:var(--radius);padding:10px 16px;margin-bottom:1rem;font-size:13px;"><span class="tt-past-banner-icon">${isFuture?'📆':'📅'}</span><span>You are logging time for a <strong>${isFuture?'future date':'past date'}</strong>. The live timer is disabled — use the manual start/end time fields to log entries.</span></div><div class="main-nav"><div class="main-nav-tab" onclick="goMaster()">Projects</div><div class="main-nav-tab" onclick="goAdHoc()">Ad Hoc Tasks</div><div class="main-nav-tab" onclick="goMasterTodos()">Master To Dos</div><div class="main-nav-tab" onclick="goPlanning()">Daily Planning</div><div class="main-nav-tab" onclick="goGoals()">Goals</div><div class="main-nav-tab" onclick="goExcel()">Legacy Report Tracking</div><div class="main-nav-tab" onclick="goTraining()">Training</div><div class="main-nav-tab active" onclick="goTimeTracker()">Time Tracker</div><div class="main-nav-tab" onclick="goTimeSummary()">Time Summary</div></div><div class="card"><div id="tt-timer-area" style="display:${isToday?'block':'none'};"><div class="tt-timer" id="tt-display">${ttFmtSec(tt.elapsed)}</div></div><div id="tt-manual-area" style="display:${isToday?'none':'block'};margin-bottom:8px;"><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><div style="display:flex;flex-direction:column;gap:3px;"><label style="font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:0.05em;">Start Time</label><input type="time" id="tt-manual-start" style="font-family:inherit;font-size:13px;" /></div><div style="display:flex;flex-direction:column;gap:3px;"><label style="font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:0.05em;">End Time</label><input type="time" id="tt-manual-end" style="font-family:inherit;font-size:13px;" /></div></div></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><input type="text" id="tt-taskInput" placeholder="What are you working on?" /><select id="tt-catSelect">${TT_CAT_OPTS}</select></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><select id="tt-ownerSelect" onchange="ttRefreshDropdowns()"><option value="">— Owner —</option><option value="Manager">Manager</option><option value="Analyst">Analyst</option></select><select id="tt-rockSelect">${ttBuildRockOpts("", "")}</select></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;"><select id="tt-adHocSelect">${ttBuildAdHocOpts('')}</select><select id="tt-projectSelect">${ttBuildProjectOpts('', '')}</select></div><div style="margin-bottom:8px;"><select id="tt-legacySelect" style="width:100%;">${ttBuildLegacyOpts('', '')}</select></div></div><div class="tt-checks"><label class="tt-check-lbl" id="tt-lbl-rock"><input type="checkbox" id="tt-chk-rock" onchange="ttUpdateCheck(\'rock\')" /> Rock Related</label><label class="tt-check-lbl" id="tt-lbl-issue"><input type="checkbox" id="tt-chk-issue" onchange="ttUpdateCheck(\'issue\')" /> Issue / Problem Solve</label><label class="tt-check-lbl" id="tt-lbl-project"><input type="checkbox" id="tt-chk-project" onchange="ttUpdateCheck(\'project\')" /> Project</label><label class="tt-check-lbl" id="tt-lbl-task"><input type="checkbox" id="tt-chk-task" onchange="ttUpdateCheck(\'task\')" /> Task</label></div><textarea id="tt-descInput" placeholder="Description (optional)…" style="width:100%;font-size:13px;font-family:inherit;min-height:60px;resize:vertical;border:1px solid var(--border2);border-radius:var(--radius-sm);padding:8px 10px;margin-bottom:8px;"></textarea><div style="display:flex;gap:8px;flex-wrap:wrap;">${isToday?`<button class="btn btn-primary" id="tt-startBtn" onclick="ttStartTimer()" ${tt.running?'disabled':''}>Start</button><button class="btn" id="tt-stopBtn" onclick="ttStopTimer()" ${!tt.running?'disabled':''}>Stop &amp; log</button><button class="btn" onclick="ttDiscardTimer()">Discard</button>`:'<button class="btn btn-primary" onclick="ttLogManualEntry()">Log Entry</button><button class="btn" onclick="ttResetTimer()">Clear</button>'}</div></div><div class="tt-metrics"><div class="tt-metric"><div class="tt-metric-val" id="tt-totalToday">0h 0m</div><div class="tt-metric-lbl">${isToday?'Today':'That day'}</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-sessionCount">0</div><div class="tt-metric-lbl">Sessions</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-rockTime">0h 0m</div><div class="tt-metric-lbl">Rock time</div></div><div class="tt-metric"><div class="tt-metric-val" id="tt-topCat">—</div><div class="tt-metric-lbl">Top category</div></div></div><div class="card" style="padding:0;overflow:hidden;"><div style="padding:12px 1.25rem;font-size:13px;font-weight:600;color:var(--text2);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><span id="tt-log-header-date">${isToday?"Today\'s log":(tt.activeDate?tt.activeDate.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'})+' log':'Log')}</span><button class="btn btn-sm" onclick="ttExportExcel()">Download Excel</button></div><div id="tt-logList"><div style="padding:2rem;text-align:center;color:var(--text3);font-size:14px;">No sessions yet — ${isToday?'start the timer to log time.':'add entries using the form above.'}</div></div></div><div id="tt-finishConfirm" style="display:none;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:1.25rem;margin-bottom:1rem;box-shadow:var(--shadow);"><p style="font-size:14px;color:var(--text2);margin-bottom:1rem;">You have <strong id="tt-finishCount">0</strong> entries totalling <strong id="tt-finishTotal">0h 0m</strong>. Clicking <strong>Save &amp; Finish</strong> will download a CSV and save the day's entries.</p><div style="display:flex;gap:8px;"><button class="btn btn-finish" onclick="ttSaveAndFinish()">Save &amp; Finish</button><button class="btn" onclick="ttCancelFinish()">Cancel</button></div></div><div style="display:flex;justify-content:flex-end;padding:1rem 0 0;"><button class="btn btn-finish" onclick="ttShowFinish()">Finish Day</button></div>`;}
 
 function renderTimeSummary() {
   function getMergedEntries() {
@@ -3619,16 +3829,16 @@ function renderTimeSummary() {
 }
 
 /* ── Keep state fresh across tabs/sessions ──
-   Every saveState() rewrites entire sheets from whatever's in this
-   tab's memory, so a stale background tab can silently overwrite
-   changes made elsewhere. Refresh from Sheets when this tab regains
-   focus, and periodically while idle — skipping refresh if a modal
-   is open so we don't yank data out from under an active edit. */
+   Saves now send only changed rows, so a stale tab can't wipe other
+   people's work, but it can still show old data. Refresh from Supabase
+   when this tab regains focus, and periodically while idle, skipping
+   refresh if a modal is open or a save is still running. */
 let lastRefresh = Date.now();
 async function refreshIfStale(minAgeMs) {
   if (document.getElementById('modal-overlay').classList.contains('open')) return;
   var ae = document.activeElement;
   if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
+  if (syncing || pendingSave || _dbBusy) return;
   if (Date.now() - lastRefresh < minAgeMs) return;
   lastRefresh = Date.now();
   await loadState();
